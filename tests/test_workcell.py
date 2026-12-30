@@ -205,6 +205,24 @@ print("RESULT", p.rounds["succeeded"], sum(p.rounds.values()))
                 both = alone.decide(x, phase), control.model.policy.act(x, torch.tensor([phase]), deterministic=True)
                 self.assertTrue(torch.allclose(*both, atol=1e-5))
 
+    def test_the_commands_as_they_are_typed(self):
+        def run(*words):
+            done = subprocess.run([sys.executable, "-m", "workcell", *map(str, words)], capture_output=True, text=True, cwd=TOY.parent.parent)
+            self.assertEqual(done.returncode, 0, done.stdout[-1500:] + done.stderr[-1500:])
+            return done.stdout
+
+        where = ("--simulation", TOY / "scenes.py", "--scenes", 64)
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = Path(folder) / "first", Path(folder) / "second"
+            self.assertIn("no problem found", run("check", TOY / "interface.py", *where))
+            train = ("train", TOY / "interface.py", *where, "--total-frames", 16_000, "--max-calls", 0, "--output")
+            self.assertIn('"finished"', run(*train, first))
+            result = json.loads(run("evaluate", first / "last", *where, "--rounds", 1))
+            self.assertEqual(result["episodes"], 64)
+            self.assertIn('"finished"', run(*train, second, "--start-from", first / "last"))
+            run("export", second / "last", "--to", Path(folder) / "policy")
+            self.assertTrue((Path(folder) / "policy/policy.py").exists())
+
     def test_a_revision_that_makes_it_worse_is_taken_back(self):
         """The new skill can never be completed, so the agent before comes back with its tree, weights and settings."""
         never = two_skills(skills=[skill("fetch", {"type": "all", "conditions": [at_least("held", 1), {"type": "metric_below", "metric": "near_object", "threshold": .1}]}), skill("bring")], config_changes={"learning_rate": .5}, focus_node_ids=["all"])

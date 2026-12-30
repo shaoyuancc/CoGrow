@@ -151,6 +151,7 @@ def evaluate(a):
     a.rollout = 2
     policy = learner(a, rounds).policy
     load_weights(policy, a.agent, optimizer=False)
+    rounds.reset()
     random = torch.Generator(rounds.device).manual_seed(a.seed)
     result = rounds.evaluate(lambda x, phase: policy.act(x, phase, random, a.deterministic), agent["curriculum"], a.rounds)
     print(json.dumps(result, indent=1))
