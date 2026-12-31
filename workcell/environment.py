@@ -67,6 +67,9 @@ class Rounds(VecEnv):
     def reset(self):
         """Every scene begins a round, from its start or, if a later skill is in focus, from a state in which that was entered."""
         self.restart(torch.arange(self.num_envs, device=self.device))
+        if self.scenes.film is not None:
+            self.scenes.film.dropped()
+            self.scenes.film.begin()
         return self.seen()
 
     def restart(self, which):
@@ -176,7 +179,15 @@ class Rounds(VecEnv):
             last = self.seen()
             for i, cut in zip(done.nonzero()[:, 0].tolist(), r["truncated"][done].tolist()):
                 infos[i] = {"terminal_observation": {k: v[i] for k, v in last.items()}, "TimeLimit.truncated": cut}
+        film = self.scenes.film
+        if film is not None:
+            film.moved(r, done)
+        if done.any():
             self.go_on(done, r["success"])
+        if film is not None:
+            film.begin(done.nonzero()[:, 0].tolist())
+            if film.over:
+                self.scenes.film = None
         return self.seen(), r["reward"].cpu().numpy(), done.cpu().numpy(), infos
 
     # ---- What the planner gets to see
@@ -232,13 +243,14 @@ class Rounds(VecEnv):
 
     # ---- Fresh rounds, to compare agents
     @torch.no_grad()
-    def evaluate(self, act, curriculum, rounds=2, count=None):
+    def evaluate(self, act, curriculum, rounds=2, count=None, film=None):
         """Every scene plays so many rounds one after the other, from starts that are the same each time and are never trained on. A scene that fails starts again. act(features, phase) gives actions.
-        Training is not disturbed: all scenes are put back as they were."""
+        film: an episodes.Film for some of the rounds. Training is not disturbed: all scenes are put back as they were."""
         everyone, W = torch.arange(self.num_envs, device=self.device), self.num_envs
         count = min(count or W, W)
         names = ("phase", "elapsed", "streak", "replayed", "features", "metrics", "tree", "obs")
         kept, state = {n: getattr(self, n) for n in names}, self.scenes.save(everyone)
+        training_film, self.scenes.film = self.scenes.film, film
         self.testing, self.tree = True, TreeRuntime(curriculum, self.metric_names, self.device)
         self.phase, self.elapsed, self.streak, self.replayed = (kept[n].clone() for n in names[:4])
         played, ends, used = torch.zeros(W, dtype=torch.long, device=self.device), {e: 0 for e in ENDS}, 0
@@ -246,6 +258,8 @@ class Rounds(VecEnv):
         sums, steps, by_round = torch.zeros(len(self.metric_names), device=self.device), 0, torch.zeros(rounds, dtype=torch.long, device=self.device)
         try:
             self.start(everyone, None, self.tests)
+            if film is not None:
+                film.begin()
             for _ in range(rounds * self.horizon):
                 counts = (played < rounds) & (everyone < count)
                 if not counts.any():
@@ -253,6 +267,9 @@ class Rounds(VecEnv):
                 r = self.advance(act(self.features, self.phase.clamp(max=self.tree.leaves - 1)))
                 used += int(counts.sum())
                 done = r["terminated"] | r["truncated"]
+                if self.scenes.film is not None:
+                    film.moved(r, done)
+                    self.scenes.film = None if film.over else film
                 for end, which in zip(ENDS, (r["success"], r["failure"], r["truncated"])):
                     ends[end] += int((which & counts).sum())
                 now = done & counts
@@ -265,7 +282,7 @@ class Rounds(VecEnv):
                 if (rest := (done & ~r["success"]).nonzero()[:, 0]).numel():
                     self.start(rest, None, [v[rest] for v in self.tests])
         finally:
-            self.testing = False
+            self.testing, self.scenes.film = False, training_film
             for n in names:
                 setattr(self, n, kept[n])
             self.scenes.restore(everyone, state)

@@ -5,7 +5,8 @@ The simulator is a Python module with
                        env.reset() starts all of them again; env.observe() returns the observations, a dictionary of tensors with one row per scene;
                        env.dt is the length of a control step in seconds
   settings(env)        optional: what a policy is told about its run
-sim.model is the MuJoCo model. sim.wake(mask) is called, if it is there, for scenes whose state was replaced.
+  record(env, which)   optional: what a recording of a round needs besides sim.qpos, for the scenes with these numbers: a dictionary of tensors with one row for each, see episodes.py
+sim.model is the MuJoCo model, and sim.qpos, if it is there, its positions, with one row per scene. sim.wake(mask) is called, if it is there, for scenes whose state was replaced.
 
 Everything that a scene remembers must be in tensors with one row per scene, as attributes of sim and env or of the objects, dictionaries and lists in them.
 They are found by making the simulator twice, with different numbers of scenes: only what has one row per scene both times belongs to a scene.
@@ -74,8 +75,10 @@ def at(root, path):
 class Scenes:
     """The simulator together with the interface of the task, and copies of what their scenes remember."""
 
+    film = None  # An episodes.Film that follows some of the scenes
+
     def __init__(self, module, interface_class, scenes, seed=0, extra=None):
-        self.scenes = scenes
+        self.scenes, self.record = scenes, getattr(module, "record", None)
         self.sim, self.env = module.make(scenes, seed)
         self.device, self.model = torch.device(self.env.device), self.sim.model
         self.settings = {"control_dt": self.env.dt, **(module.settings(self.env) if hasattr(module, "settings") else {})}
@@ -124,6 +127,8 @@ class Scenes:
             bad = ~torch.isfinite(command).all(1)
             obs, over = self.env.step(torch.where(bad[:, None], 0.0, command))
             obs, broken = clean(obs), broken | bad | over
+            if self.film is not None:
+                self.film.step()
         return obs, broken
 
 

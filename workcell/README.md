@@ -48,10 +48,21 @@ Every run begins with one skill for the whole round. `--total-frames` is the bud
 | Reviews by the planner | The first after 1/16 of the budget, then when the planner asks for the next, 3.75% to 12.5% of the budget later. At most 12, and none in the last 1/8. Training goes on meanwhile |
 | Comparison after a change of the tree | When the root has been in focus for 1/32 of the budget. Both agents play the same fresh starts. If the new one is worse, the old one comes back |
 
-A run folder has `events.jsonl` (everything that happened), `manifest.json` (the state now), `planner/call_*/` (question and answer of each review), the agents `best/`, `latest/`, `last/` and `revision_*/`, and `sb3/progress.csv` (the numbers of PPO). `--start-from <agent>` goes on from a saved agent in a new run, if metrics, features and actions are the same. SIGTERM or `--minutes` ends a run early, and the last agent is still evaluated and saved.
+A run folder has `events.jsonl` (everything that happened), `manifest.json` (the state now), `planner/call_*/` (question and answer of each review), the agents `best/`, `latest/`, `last/` and `revision_*/`, `sb3/progress.csv` (the numbers of PPO), and the recordings. `--start-from <agent>` goes on from a saved agent in a new run, if metrics, features and actions are the same. SIGTERM or `--minutes` ends a run early, and the last agent is still evaluated and saved.
+
+## Recordings
+A training run records a few rounds, so that one can see what the numbers mean:
+
+| Which rounds | How many |
+| --- | --- |
+| Of each evaluation, the first round from the same starts every time | 4, or `--episodes N`. 0 records nothing at all |
+| Of the training after it, rounds that reached the skill in focus and did not complete it | At most 2 |
+| Of a saved agent, when you ask: `python -m workcell evaluate runs/first/best --record 8` | 8. They are added to the run that the agent is from |
+
+`episodes.jsonl` has a line for each: when, how it ended, in which skill, and the reward. `episodes/<name>/record.npz` has the positions of everything 10 times a second (`scene_time`, `qpos`, with the names in `joints`), and for every transition the skill that acted, the reward and the measures (`step_time`, `skill`, `reward`, `metrics`). `episodes.py` describes all of it. Recording does not change the training.
 
 ## Connecting a simulator
-`simulation.py` says what it needs: a module with `make(scenes, seed)`. The default is the module `scenes` on the Python path, `--simulation` names another module or file. The state of a scene is found by itself: every tensor with one row per scene.
+`simulation.py` says what it needs: a module with `make(scenes, seed)`. The default is the module `scenes` on the Python path, `--simulation` names another module or file. The state of a scene is found by itself: every tensor with one row per scene. Recordings have positions if there is `sim.qpos`, and what the optional `record(env, which)` adds.
 
 The planner is called through the `claude` command, see `cogrow_core/planning/claude.py`. It has no tools and sees only the evidence of the run.
 

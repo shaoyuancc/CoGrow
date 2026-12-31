@@ -146,14 +146,21 @@ def train(a):
 
 @torch.no_grad()
 def evaluate(a):
-    agent = read_agent(a.agent)
+    agent, run = read_agent(a.agent), a.agent.resolve().parent
+    if a.record and not (run / "events.jsonl").exists():
+        sys.exit(f"--record adds to the recordings of the training run that the agent is from, but {run} is none")
     rounds = build(a, a.agent / "interface.py", agent["curriculum"], agent["config"], fresh=1)
     a.rollout = 2
     policy = learner(a, rounds).policy
     load_weights(policy, a.agent, optimizer=False)
     rounds.reset()
     random = torch.Generator(rounds.device).manual_seed(a.seed)
-    result = rounds.evaluate(lambda x, phase: policy.act(x, phase, random, a.deterministic), agent["curriculum"], a.rounds)
+    film = None
+    if a.record:
+        from workcell.episodes import Film
+        which = range(min(a.record, rounds.num_envs))
+        film = Film(rounds, run, "asked", list(which), len(which), frames=agent["frames"], revision=agent["curriculum"]["revision"], focus=agent["curriculum"]["tree"]["node_id"], agent=a.agent.name, seed=a.seed)
+    result = rounds.evaluate(lambda x, phase: policy.act(x, phase, random, a.deterministic), agent["curriculum"], a.rounds, film=film)
     print(json.dumps(result, indent=1))
     if a.output:
         a.output.write_text(json.dumps(result, indent=1) + "\n")
@@ -209,6 +216,7 @@ def main():
     c.add_argument("--start-from", type=Path, help="a saved agent with the same metrics, features and actions, to go on from")
     c.add_argument("--rollout", type=int, default=64, help="transitions of every scene between two updates")
     c.add_argument("--eval-rounds", type=int, default=2, help="rounds that every scene plays, one after the other, in an evaluation")
+    c.add_argument("--episodes", type=int, default=4, help="starts whose first round is recorded at every evaluation, and scenes in which rounds of training that did not succeed are looked for. 0: no recordings")
     c.add_argument("--max-calls", type=int, default=12, choices=range(13), metavar="0-12", help="reviews by the planner. 0: the tree stays as it is")
     c.add_argument("--model", default="claude-opus-5-6")
     c.add_argument("--reasoning-effort", default="high")
@@ -216,6 +224,7 @@ def main():
     c.add_argument("agent", type=Path)
     simulator(c, 1024)
     c.add_argument("--rounds", type=int, default=2)
+    c.add_argument("--record", type=int, default=0, metavar="N", help="also record the first round of so many scenes, in episodes/ of the training run")
     c.add_argument("--deterministic", action="store_true", help="mean actions instead of drawn ones")
     c.add_argument("--output", type=Path)
     c = command("export", export, "Write a saved agent as a policy: a folder with policy.py.")

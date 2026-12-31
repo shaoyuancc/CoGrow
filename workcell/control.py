@@ -18,9 +18,11 @@ import torch
 
 from workcell import planner
 from workcell.curriculum import apply_decision, same_structure
+from workcell.episodes import Film
 
 GRADUATION, MINIMUM_ROUNDS = .3, 64
 EVALUATION_SEED = 70_000_000
+FAILURES, LOOKS = 2, 5  # Rounds of training that did not succeed to record after an evaluation, and how many rounds of a scene to look at for that
 
 
 def write(path, value):
@@ -98,8 +100,10 @@ class Control(BaseCallback):
         if self.frames - self.last_progress >= max(self.total // 200, 1):
             new, seconds = self.frames - self.last_progress, time.monotonic() - getattr(self, "last_time", self.began)
             self.last_progress, self.last_time = self.frames, time.monotonic()
-            whole = self.rounds.statistics()["whole_rounds"]
-            self.emit("training_progress", focus=self.focus, focus_rounds=self.rounds.focus_rounds, focus_successes=self.rounds.focus_successes, rounds=whole, transitions_per_second=round(new / max(seconds, 1e-6)))
+            now = self.rounds.statistics()
+            whole = now["whole_rounds"]
+            skills = [{"name": s["name"], "completed": s["completions"], "not_completed": sum(s[f"{kind}_rounds_that_{end}_here"] for kind in ("fresh", "replayed") for end in ("failed", "ran_out_of_time"))} for s in now["skills"]]
+            self.emit("training_progress", learner_frames=int(self.model.num_timesteps), revision=self.curriculum["revision"], skills=skills, focus=self.focus, focus_rounds=self.rounds.focus_rounds, focus_successes=self.rounds.focus_successes, rounds=whole, transitions_per_second=round(new / max(seconds, 1e-6)))
             self.manifest()
         self.apply_ready()
         self.advance_focus()
@@ -116,6 +120,7 @@ class Control(BaseCallback):
     def begin_focus(self):
         self.rounds.set_focus(self.focus)
         self.focus_start = self.frames
+        self.watch_training()
         self.model._last_obs = self.rounds.reset()
         self.model._last_episode_starts = np.ones(self.rounds.num_envs, dtype=bool)
 
@@ -130,23 +135,36 @@ class Control(BaseCallback):
             self.begin_focus()
 
     # ---- Evaluation
-    def evaluate(self, policy=None, curriculum=None):
+    def evaluate(self, policy=None, curriculum=None, film=None):
         """The current agent, or another one, on the fixed fresh starts, with the same random numbers each time."""
         policy, random = policy or self.model.policy, torch.Generator(self.rounds.device).manual_seed(EVALUATION_SEED)
         policy.set_training_mode(False)
-        return self.rounds.evaluate(lambda x, phase: policy.act(x, phase, random), curriculum or self.curriculum, self.args.eval_rounds)
+        return self.rounds.evaluate(lambda x, phase: policy.act(x, phase, random), curriculum or self.curriculum, self.args.eval_rounds, film=film)
 
     def development(self):
-        result = {"revision": self.curriculum["revision"], **self.evaluate()}
+        result = {"revision": self.curriculum["revision"], **self.evaluate(film=self.film("evaluation", range(self.args.episodes)))}
         self.history.append({"frames": self.frames, **result})
         self.emit("development_evaluation", **result)
         if result["success_rate"] > self.best:
             self.best, self.best_frame = result["success_rate"], self.frames
             self.save("best", development=result)
         self.save("latest", development=result)
+        self.watch_training()
         self.next_evaluation = self.frames + max(self.total // 16, 10 * result["transitions"])
         self.manifest()
         return result
+
+    # ---- Recordings
+    def film(self, kind, which, most=None, **more):
+        which = [i for i in which if i < self.rounds.num_envs]
+        return Film(self.rounds, self.output, kind, which, len(which) if most is None else most, frames=self.frames, revision=self.curriculum["revision"], focus=self.focus, **more) if which else None
+
+    def watch_training(self):
+        """Records the next rounds of training that came to the skills in focus and did not complete them."""
+        rounds = self.rounds
+        missed = lambda ended: ended["phase"] >= rounds.first and not (ended["success"] or ended["focus_done"])
+        last = range(max(0, rounds.num_envs - self.args.episodes), rounds.num_envs)
+        rounds.scenes.film = self.film("training", last, FAILURES, tries=LOOKS, wanted=missed)
 
     # ---- The agent before and after a revision
     def capture(self):

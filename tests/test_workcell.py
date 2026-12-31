@@ -21,6 +21,7 @@ if READY:
     from workcell import __main__ as cli, planner
     from workcell.control import Control
     from workcell.curriculum import CONFIG, apply_decision, initial_curriculum, same_structure, validate_curriculum
+    from workcell.episodes import Film
     from workcell.simulation import load
     from workcell.tree import TreeRuntime
 
@@ -50,7 +51,7 @@ def two_skills(**more):
 
 def options(folder, **more):
     return argparse.Namespace(**{"interface": TOY / "interface.py", "simulation": str(TOY / "scenes.py"), "scenes": 64, "seed": 0, "rollout": 16, "output": Path(folder) / "run", "total_frames": 40_000, "minutes": None,
-                                 "start_from": None, "eval_rounds": 2, "max_calls": 0, "model": "none", "reasoning_effort": "high", **more})
+                                 "start_from": None, "eval_rounds": 2, "episodes": 4, "max_calls": 0, "model": "none", "reasoning_effort": "high", **more})
 
 
 @unittest.skipUnless(READY, "needs PyTorch and Stable-Baselines3")
@@ -217,11 +218,47 @@ print("RESULT", p.rounds["succeeded"], sum(p.rounds.values()))
             self.assertIn("no problem found", run("check", TOY / "interface.py", *where))
             train = ("train", TOY / "interface.py", *where, "--total-frames", 16_000, "--max-calls", 0, "--output")
             self.assertIn('"finished"', run(*train, first))
-            result = json.loads(run("evaluate", first / "last", *where, "--rounds", 1))
+            result = json.loads(run("evaluate", first / "last", *where, "--rounds", 1, "--record", 3))
             self.assertEqual(result["episodes"], 64)
+            kept = [json.loads(x) for x in (first / "episodes.jsonl").read_text().splitlines()]
+            self.assertEqual([(e["kind"], e["scene"]) for e in kept[-3:]], [("asked", 0), ("asked", 1), ("asked", 2)])
+            self.assertTrue(all((first / "episodes" / e["episode"] / "record.npz").exists() for e in kept))
             self.assertIn('"finished"', run(*train, second, "--start-from", first / "last"))
             run("export", second / "last", "--to", Path(folder) / "policy")
             self.assertTrue((Path(folder) / "policy/policy.py").exists())
+
+    def test_recordings_show_what_happened_and_change_nothing(self):
+        def play(film_of):
+            rounds = self.rounds(apply_decision(initial_curriculum(METRICS), two_skills(), METRICS)[0])
+            rounds.scenes.sim.qpos = rounds.scenes.env.at  # The toy has no joints
+            torch.manual_seed(0)
+            rounds.set_focus("n_bring")
+            rounds.scenes.film = film = film_of(rounds)
+            rounds.reset()
+            out = []
+            for _ in range(200):
+                rounds.scenes.sim.qpos = rounds.scenes.env.at
+                rounds.step_async(torch.rand(rounds.num_envs, 2) * 2 - 1)
+                out.append(rounds.step_wait()[1])
+            return np.stack(out), film
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            wanted = lambda ended: ended["phase"] == 1 and not ended["success"]
+            alone, _ = play(lambda rounds: None)
+            seen, film = play(lambda rounds: Film(rounds, folder, "training", [3, 5, 9], 2, tries=50, wanted=wanted, frames=7))
+            np.testing.assert_array_equal(alone, seen)
+            self.assertTrue(film.over)
+            lines = [json.loads(x) for x in (folder / "episodes.jsonl").read_text().splitlines()]
+            self.assertEqual(len(lines), 2)
+            for line in lines:
+                self.assertEqual((line["ended_in"], line["result"], line["frames"]), ("bring", "ran_out_of_time", 7))
+                with np.load(folder / "episodes" / line["episode"] / "record.npz") as kept:
+                    self.assertAlmostEqual(kept["step_time"][-1], line["seconds"], 5)
+                    self.assertAlmostEqual(kept["scene_time"][-1], line["seconds"], 5)
+                    self.assertEqual(kept["metrics"].shape, (len(kept["skill"]), 3))
+                    self.assertEqual(list(kept["skills"]), ["fetch", "bring"])
+                    self.assertAlmostEqual(float(kept["reward"].sum()), line["reward"], 3)
 
     def test_a_revision_that_makes_it_worse_is_taken_back(self):
         """The new skill can never be completed, so the agent before comes back with its tree, weights and settings."""
